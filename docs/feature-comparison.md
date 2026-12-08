@@ -18,7 +18,7 @@ not yet tested on DecksmithOS hardware unless stated.
 | Browse, search, filter | Touch browser, BPM/key/tag filters, history, playlist edit | Mixxx library: search with `bpm:`/`key:`/`genre:` filters, crates, playlists, history, Auto DJ; touch row height and scrolling still open |
 | Keylock / sync / quantize | All | Mixxx 2.5 |
 | Key sync / key shift | Most (not XDJ-RX3, XDJ-AN) | Mixxx 2.5 (sync key, pitch up/down) |
-| Hot cues / saved loops | 8 per deck, memory cues, saved loops | Up to 36 hot cues per track, saved loops (Mixxx 2.5); how many are reachable depends on the controller and skin |
+| Hot cues / saved loops | 8 per deck, memory cues, saved loops | Up to 36 hot cues per track, saved loops (Mixxx 2.5); how many are reachable depends on the controller and skin. DecksmithOS places intro / chorus / break / chorus / outro cues on tracks without any (Mixxx patch 0033) |
 | Smart Cue / Gate Cue | CDJ-3000X (Gate Cue also XDJ-RX3/AZ) | Hot cue preview while held works in Mixxx; Smart Cue: no |
 | Loops, beat jump, slip, reverse | All | Mixxx 2.5 (also loop roll, censor) |
 | Tempo range | ±6% ... ±100% | Selectable up to ±90% (Mixxx 2.5) |

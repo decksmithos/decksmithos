@@ -1,0 +1,1465 @@
+Description: Automatic hot cues: intro, chorus (most repeated block), break, outro
+ AnalyzerAutoCues (after AnalyzerPhrases) places hot cues on tracks that
+ have none: pad 1 an intro loop from the first downbeat, pad 2 a loop on
+ the chorus, pad 3 the first breakdown after it, pad 4 another occurrence
+ of the chorus, pad 5 an outro loop; loops of [Library],AutoCueLoopBars
+ bars (default 8), on bar lines and phrase starts (rekordbox or detected
+ phrases, patch 0020). A pad stays empty if its part is not found.
+ .
+ The chorus is found by repetition, not loudness (in hip-hop the beat loops
+ under verses and choruses alike): log spectrum 300 Hz..5 kHz in 60 bands
+ per quarter beat (8192-point FFT, 1024 hop at 44.1/48 kHz), beat vectors
+ centred and normalised, mean similarity of 32-beat blocks along each lag
+ minus that lag's median, scaled by the median and MAD of all values; the
+ block outside the first 8 % / last 15 % of the sound whose up to 3 repeats
+ (2.5 MADs or more, a block apart) add up highest. Measured with a Python
+ prototype of the same steps against chorus lines from synced lyrics: the
+ chorus loop starts inside a chorus for 57 of 80 hip-hop/R&B/pop tracks
+ (loudest block 31, random 28) and 46 of 61 tracks not used for tuning.
+ Not yet measured with Mixxx's own beat grids.
+ .
+ Runs once per track: a marker row in the analysis table
+ (TYPE_DECKSMITHOS_AUTO_CUES = 1002) keeps cues the DJ moved or deleted;
+ tracks with any hot cue are never touched, also if one is set during the
+ analysis. Tracks over 15 minutes are skipped. [Library],AutoCues=0
+ switches it off.
+Author: DecksmithOS
+Forwarded: no
+Last-Update: 2026-12-08
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 6c2ad4b..fa75b4c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -731,6 +731,8 @@ add_library(mixxx-lib STATIC EXCLUDE_FROM_ALL
+   src/analyzer/analyzerscheduledtrack.cpp
+   src/analyzer/analyzersilence.cpp
+   src/analyzer/analyzerphrases.cpp
++  src/analyzer/analyzerautocues.cpp
++  src/analyzer/chorusdetector.cpp
+   src/analyzer/phrasedetector.cpp
+   src/analyzer/analyzerthread.cpp
+   src/analyzer/analyzertrack.cpp
+@@ -2138,6 +2140,7 @@ if(BUILD_TESTING)
+     src-mixxx-test
+     src/test/analyserwaveformtest.cpp
+     src/test/analyzerphrases_test.cpp
++    src/test/chorusdetector_test.cpp
+     src/test/analyzersilence_test.cpp
+     src/test/audiotaperpot_test.cpp
+     src/test/autodjprocessor_test.cpp
+diff --git a/src/analyzer/analyzerautocues.cpp b/src/analyzer/analyzerautocues.cpp
+new file mode 100644
+index 0000000..9a3f7ab
+--- /dev/null
++++ b/src/analyzer/analyzerautocues.cpp
+@@ -0,0 +1,306 @@
++#include "analyzer/analyzerautocues.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++
++#include "analyzer/analyzerbeats.h"
++#include "analyzer/analyzertrack.h"
++#include "analyzer/chorusdetector.h"
++#include "analyzer/constants.h"
++#include "dsp/transforms/FFT.h"
++#include "track/cue.h"
++#include "track/track.h"
++#include "util/logger.h"
++
++namespace {
++
++namespace cd = mixxx::chorusdetect;
++
++const mixxx::Logger kLogger("AnalyzerAutoCues");
++
++const ConfigKey kAutoCuesKey(QStringLiteral("[Library]"), QStringLiteral("AutoCues"));
++const ConfigKey kLoopBarsKey(QStringLiteral("[Library]"), QStringLiteral("AutoCueLoopBars"));
++
++constexpr int kDefaultLoopBars = 8;
++constexpr double kMaxSeconds = 15 * 60;
++
++// Colours of Mixxx's hot cue palette
++constexpr mixxx::RgbColor kGreen(0x32BE44);
++constexpr mixxx::RgbColor kRed(0xC50A08);
++constexpr mixxx::RgbColor kBlue(0x0044FF);
++constexpr mixxx::RgbColor kYellow(0xF8D200);
++constexpr mixxx::RgbColor kPurple(0xAF00CC);
++
++bool hasHotCue(const Track& track) {
++    const QList<CuePointer> cues = track.getCuePoints();
++    return std::any_of(cues.begin(), cues.end(), [](const CuePointer& pCue) {
++        return pCue && pCue->getHotCue() != Cue::kNoHotCue;
++    });
++}
++
++cd::SectionKind sectionKind(mixxx::TrackStructure::PhraseKind kind) {
++    using Kind = mixxx::TrackStructure::PhraseKind;
++    switch (kind) {
++    case Kind::Intro:
++        return cd::SectionKind::Intro;
++    case Kind::Chorus:
++        return cd::SectionKind::Chorus;
++    case Kind::Down:
++    case Kind::Bridge:
++        return cd::SectionKind::Break;
++    case Kind::Outro:
++        return cd::SectionKind::Outro;
++    default:
++        return cd::SectionKind::Other;
++    }
++}
++
++QString cueLabel(cd::CueRole role) {
++    switch (role) {
++    case cd::CueRole::Intro:
++        return QStringLiteral("Intro");
++    case cd::CueRole::Chorus:
++        return QStringLiteral("Chorus");
++    case cd::CueRole::Break:
++        return QStringLiteral("Break");
++    case cd::CueRole::OtherChorus:
++        return QStringLiteral("Chorus 2");
++    case cd::CueRole::Outro:
++        return QStringLiteral("Outro");
++    }
++    return QString();
++}
++
++mixxx::RgbColor cueColor(cd::CueRole role) {
++    switch (role) {
++    case cd::CueRole::Intro:
++        return kGreen;
++    case cd::CueRole::Chorus:
++        return kRed;
++    case cd::CueRole::Break:
++        return kBlue;
++    case cd::CueRole::OtherChorus:
++        return kYellow;
++    case cd::CueRole::Outro:
++        return kPurple;
++    }
++    return kRed;
++}
++
++/// Index of the beat closest to a position, -1 if none
++int beatIndex(const std::vector<mixxx::audio::FramePos>& beats, mixxx::audio::FramePos pos) {
++    if (!pos.isValid() || beats.empty()) {
++        return -1;
++    }
++    const auto it = std::lower_bound(beats.begin(), beats.end(), pos);
++    if (it == beats.end()) {
++        return static_cast<int>(beats.size()) - 1;
++    }
++    if (it != beats.begin() && (pos - *std::prev(it)) < (*it - pos)) {
++        return static_cast<int>(it - beats.begin()) - 1;
++    }
++    return static_cast<int>(it - beats.begin());
++}
++
++} // namespace
++
++AnalyzerAutoCues::AnalyzerAutoCues(UserSettingsPointer pConfig,
++        const AnalyzerBeats* pAnalyzerBeats,
++        const QSqlDatabase& database)
++        : m_pConfig(pConfig),
++          m_pAnalyzerBeats(pAnalyzerBeats),
++          m_hasDatabase(database.isValid()),
++          m_analysisDao(pConfig),
++          m_fftSize(0),
++          m_hop(0),
++          m_frameLength(0),
++          m_monoStart(0) {
++    if (m_hasDatabase) {
++        m_analysisDao.initialize(database);
++    }
++}
++
++AnalyzerAutoCues::~AnalyzerAutoCues() = default;
++
++// static
++bool AnalyzerAutoCues::isEnabled(const UserSettingsPointer& pConfig) {
++    return pConfig->getValue(kAutoCuesKey, true);
++}
++
++bool AnalyzerAutoCues::initialize(const AnalyzerTrack& track,
++        mixxx::audio::SampleRate sampleRate,
++        SINT frameLength) {
++    if (frameLength <= 0 || !sampleRate.isValid() || !isEnabled(m_pConfig)) {
++        return false;
++    }
++    if (frameLength / sampleRate.toDouble() > kMaxSeconds) {
++        return false; // a mix, not a track
++    }
++    const TrackPointer& pTrack = track.getTrack();
++    const bool beatsAnalyzing = m_pAnalyzerBeats && m_pAnalyzerBeats->isAnalyzing();
++    if (!pTrack->getBeats() && !beatsAnalyzing) {
++        return false;
++    }
++    if (hasHotCue(*pTrack)) {
++        return false;
++    }
++    if (m_hasDatabase && m_analysisDao.hasAutoCuesMarker(pTrack->getId())) {
++        return false; // placed before; the DJ deleted them since
++    }
++
++    const int rate = static_cast<int>(sampleRate.value());
++    m_fftSize = cd::fftSize(rate);
++    m_hop = cd::hopSize(rate);
++    m_frameLength = frameLength;
++    m_pFft = std::make_unique<FFTReal>(m_fftSize);
++    m_window.resize(m_fftSize);
++    for (int i = 0; i < m_fftSize; ++i) {
++        // periodic Hann
++        m_window[i] = 0.5 - 0.5 * std::cos(2 * std::numbers::pi * i / m_fftSize);
++    }
++    m_bandOfBin = cd::bandOfBin(m_fftSize, rate);
++    m_binsPerBand.assign(cd::kBands, 0);
++    for (int band : m_bandOfBin) {
++        if (band >= 0) {
++            ++m_binsPerBand[band];
++        }
++    }
++    m_fftIn.assign(m_fftSize, 0);
++    m_fftRe.assign(m_fftSize, 0);
++    m_fftIm.assign(m_fftSize, 0);
++    // The first window is centred on the first sample
++    m_mono.assign(m_fftSize / 2, 0.0f);
++    m_monoStart = 0;
++    m_bandPower.clear();
++    m_bandPower.reserve((frameLength / m_hop + 1) * cd::kBands);
++    return true;
++}
++
++bool AnalyzerAutoCues::processSamples(const CSAMPLE* pIn, SINT count) {
++    // Mixxx 2.5: the analyzers always get stereo samples
++    const SINT frames = count / mixxx::kAnalysisChannels;
++    for (SINT f = 0; f < frames; ++f) {
++        m_mono.push_back(0.5f * (pIn[2 * f] + pIn[2 * f + 1]));
++    }
++    analyzeWindows();
++    return true;
++}
++
++void AnalyzerAutoCues::analyzeWindows() {
++    while (m_mono.size() - m_monoStart >= static_cast<size_t>(m_fftSize)) {
++        const float* pWindow = m_mono.data() + m_monoStart;
++        for (int i = 0; i < m_fftSize; ++i) {
++            m_fftIn[i] = pWindow[i] * m_window[i];
++        }
++        m_pFft->forward(m_fftIn.data(), m_fftRe.data(), m_fftIm.data());
++        const size_t offset = m_bandPower.size();
++        m_bandPower.resize(offset + cd::kBands, 0.0f);
++        std::vector<double> sums(cd::kBands, 0.0);
++        for (int k = 0; k < static_cast<int>(m_bandOfBin.size()); ++k) {
++            const int band = m_bandOfBin[k];
++            if (band >= 0) {
++                sums[band] += m_fftRe[k] * m_fftRe[k] + m_fftIm[k] * m_fftIm[k];
++            }
++        }
++        for (int band = 0; band < cd::kBands; ++band) {
++            m_bandPower[offset + band] = static_cast<float>(
++                    sums[band] / std::max(1, m_binsPerBand[band]));
++        }
++        m_monoStart += m_hop;
++    }
++    // Drop consumed samples now and then
++    if (m_monoStart > static_cast<size_t>(16 * m_fftSize)) {
++        m_mono.erase(m_mono.begin(), m_mono.begin() + m_monoStart);
++        m_monoStart = 0;
++    }
++}
++
++void AnalyzerAutoCues::storeResults(TrackPointer pTrack) {
++    // The last windows, zero padded
++    m_mono.resize(m_mono.size() + m_fftSize / 2, 0.0f);
++    analyzeWindows();
++
++    const mixxx::BeatsPointer pBeats = pTrack->getBeats();
++    if (!pBeats || m_bandPower.empty() || hasHotCue(*pTrack)) {
++        return;
++    }
++    std::vector<mixxx::audio::FramePos> beats;
++    const mixxx::audio::FramePos end(static_cast<double>(m_frameLength));
++    for (auto it = pBeats->iteratorFrom(mixxx::audio::kStartFramePos);
++            it != pBeats->cend() && it->isValid() && *it <= end; // a beat at the very end closes the last one
++            ++it) {
++        beats.push_back(*it);
++        if (static_cast<int>(beats.size()) > cd::kMaxBeats + 1) {
++            break;
++        }
++    }
++    if (beats.size() < 2) {
++        return;
++    }
++    std::vector<double> beatFrames;
++    beatFrames.reserve(beats.size());
++    for (const auto& beat : beats) {
++        beatFrames.push_back(beat.value());
++    }
++    const cd::Result chorus = cd::detect(m_bandPower, m_hop, beatFrames);
++    const int numBeats = static_cast<int>(beats.size()) - 1;
++
++    std::vector<cd::Section> sections;
++    int firstDownbeat = -1;
++    if (const mixxx::TrackStructurePointer pStructure = pTrack->getStructure()) {
++        for (const auto& phrase : pStructure->phrases()) {
++            const int start = beatIndex(beats, phrase.start);
++            const int stop = beatIndex(beats, phrase.end);
++            if (start >= 0 && stop > start && start < numBeats) {
++                sections.push_back(cd::Section{
++                        start, std::min(stop, numBeats), sectionKind(phrase.kind)});
++            }
++        }
++        std::sort(sections.begin(), sections.end(), [](const auto& a, const auto& b) {
++            return a.startBeat < b.startBeat;
++        });
++        firstDownbeat = beatIndex(beats, pStructure->firstDownbeat());
++    }
++    if (firstDownbeat < 0) {
++        firstDownbeat = sections.empty() ? 0 : sections.front().startBeat;
++    }
++    const int loopBars = std::clamp(
++            m_pConfig->getValue(kLoopBarsKey, kDefaultLoopBars), 1, 64);
++    const std::vector<cd::PlannedCue> plan =
++            cd::planCues(numBeats, firstDownbeat, sections, chorus, loopBars);
++
++    // The DJ may have set a hot cue while this ran
++    if (hasHotCue(*pTrack)) {
++        return;
++    }
++    for (const auto& planned : plan) {
++        const bool loop = planned.endBeat >= 0;
++        CuePointer pCue = pTrack->createAndAddCue(
++                loop ? mixxx::CueType::Loop : mixxx::CueType::HotCue,
++                planned.hotCue,
++                beats[planned.startBeat],
++                loop ? beats[planned.endBeat] : mixxx::audio::kInvalidFramePos,
++                cueColor(planned.role));
++        if (pCue) {
++            pCue->setLabel(cueLabel(planned.role));
++        }
++    }
++    kLogger.info() << "Placed" << plan.size() << "hot cues"
++                   << (chorus.startBeat >= 0 ? "(chorus found)" : "(no chorus found)")
++                   << "in" << pTrack->getLocation();
++    if (m_hasDatabase && pTrack->getId().isValid()) {
++        m_analysisDao.saveAutoCuesMarker(pTrack->getId());
++    }
++}
++
++void AnalyzerAutoCues::cleanup() {
++    m_pFft.reset();
++    m_window = {};
++    m_fftIn = {};
++    m_fftRe = {};
++    m_fftIm = {};
++    m_mono = {};
++    m_monoStart = 0;
++    m_bandPower = {};
++}
+diff --git a/src/analyzer/analyzerautocues.h b/src/analyzer/analyzerautocues.h
+new file mode 100644
+index 0000000..a441a36
+--- /dev/null
++++ b/src/analyzer/analyzerautocues.h
+@@ -0,0 +1,68 @@
++#pragma once
++
++#include <QSqlDatabase>
++#include <memory>
++#include <vector>
++
++#include "analyzer/analyzer.h"
++#include "library/dao/analysisdao.h"
++#include "preferences/usersettings.h"
++
++class AnalyzerBeats;
++class FFTReal;
++
++/// DecksmithOS: places hot cues on tracks that have none, so a new track
++/// can be found on the pads instead of searched by ear (see
++/// analyzer/chorusdetector.h): pad 1 an intro loop, 2 a chorus loop (the
++/// most repeated block of the track), 3 the first breakdown, 4 another
++/// chorus, 5 an outro loop; loops of [Library],AutoCueLoopBars bars
++/// (default 8), on bar lines and phrase starts.
++///
++/// Runs once per track (a marker in the analysis table): a track whose
++/// automatic cues the DJ moved or deleted keeps the DJ's version. Tracks
++/// with any hot cue (the DJ's, rekordbox's, from DECKSMITHOS/ on a drive)
++/// are left alone. Needs the beat grid, and uses the track structure
++/// (rekordbox or detected phrases, patch 0020) where it has one; it runs
++/// after AnalyzerPhrases. [Library],AutoCues=0 switches it off.
++///
++/// While decoding it keeps kBands band powers (300 Hz..5 kHz) per ~23 ms
++/// (an 8192-point FFT at 44.1/48 kHz). Tracks over 15 minutes (mixes) are
++/// skipped.
++class AnalyzerAutoCues : public Analyzer {
++  public:
++    AnalyzerAutoCues(UserSettingsPointer pConfig,
++            const AnalyzerBeats* pAnalyzerBeats,
++            const QSqlDatabase& database = QSqlDatabase());
++    ~AnalyzerAutoCues() override;
++
++    static bool isEnabled(const UserSettingsPointer& pConfig);
++
++    bool initialize(const AnalyzerTrack& track,
++            mixxx::audio::SampleRate sampleRate,
++            SINT frameLength) override;
++    bool processSamples(const CSAMPLE* pIn, SINT count) override;
++    void storeResults(TrackPointer pTrack) override;
++    void cleanup() override;
++
++  private:
++    void analyzeWindows();
++
++    const UserSettingsPointer m_pConfig;
++    const AnalyzerBeats* const m_pAnalyzerBeats;
++    const bool m_hasDatabase;
++    AnalysisDao m_analysisDao;
++
++    int m_fftSize;
++    int m_hop;
++    SINT m_frameLength;
++    std::unique_ptr<FFTReal> m_pFft;
++    std::vector<double> m_window;
++    std::vector<int> m_bandOfBin;
++    std::vector<int> m_binsPerBand;
++    std::vector<double> m_fftIn;
++    std::vector<double> m_fftRe;
++    std::vector<double> m_fftIm;
++    std::vector<float> m_mono; ///< samples not yet consumed, from m_monoStart
++    size_t m_monoStart;
++    std::vector<float> m_bandPower; ///< kBands values per hop
++};
+diff --git a/src/analyzer/analyzerthread.cpp b/src/analyzer/analyzerthread.cpp
+index 2203cc5..dc29456 100644
+--- a/src/analyzer/analyzerthread.cpp
++++ b/src/analyzer/analyzerthread.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "analyzer/analyzerbeats.h"
+ #include "util/threadplacement.h"
++#include "analyzer/analyzerautocues.h"
+ #include "analyzer/analyzerebur128.h"
+ #include "analyzer/analyzergain.h"
+ #include "analyzer/analyzerkey.h"
+@@ -97,9 +98,11 @@ void AnalyzerThread::doRun() {
+     // before returning from this function.
+     mixxx::DbConnectionPooler dbConnectionPooler;
+ 
+-    // DecksmithOS: phrase detection saves the track structure
++    // DecksmithOS: phrase detection saves the track structure, the
++    // automatic hot cues their marker
+     const bool detectPhrases = AnalyzerPhrases::isEnabled(m_pConfig);
+-    if ((m_modeFlags & AnalyzerModeFlags::WithWaveform) || detectPhrases) {
++    const bool autoCues = AnalyzerAutoCues::isEnabled(m_pConfig);
++    if ((m_modeFlags & AnalyzerModeFlags::WithWaveform) || detectPhrases || autoCues) {
+         dbConnectionPooler = mixxx::DbConnectionPooler(m_dbConnectionPool); // move assignment
+         if (!dbConnectionPooler.isPooling()) {
+             kLogger.warning()
+@@ -133,6 +136,11 @@ void AnalyzerThread::doRun() {
+         m_analyzers.push_back(AnalyzerWithState(std::make_unique<AnalyzerPhrases>(
+                 m_pConfig, pPlainAnalyzerBeats, dbConnection)));
+     }
++    if (autoCues) {
++        // After AnalyzerPhrases: it uses the track structure
++        m_analyzers.push_back(AnalyzerWithState(std::make_unique<AnalyzerAutoCues>(
++                m_pConfig, pPlainAnalyzerBeats, dbConnection)));
++    }
+     m_analyzers.push_back(AnalyzerWithState(std::make_unique<AnalyzerKey>(m_pConfig)));
+     m_analyzers.push_back(AnalyzerWithState(std::make_unique<AnalyzerSilence>(m_pConfig)));
+     DEBUG_ASSERT(!m_analyzers.empty());
+diff --git a/src/analyzer/chorusdetector.cpp b/src/analyzer/chorusdetector.cpp
+new file mode 100644
+index 0000000..8af98c3
+--- /dev/null
++++ b/src/analyzer/chorusdetector.cpp
+@@ -0,0 +1,447 @@
++#include "analyzer/chorusdetector.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++namespace mixxx::chorusdetect {
++
++namespace {
++
++constexpr float kMissing = std::numeric_limits<float>::quiet_NaN();
++
++/// Median like numpy's (mean of the two middle values for an even count).
++double median(std::vector<double>* pValues) {
++    auto& v = *pValues;
++    if (v.empty()) {
++        return 0;
++    }
++    const auto mid = v.begin() + v.size() / 2;
++    std::nth_element(v.begin(), mid, v.end());
++    if (v.size() % 2 == 1) {
++        return *mid;
++    }
++    const double upper = *mid;
++    const double lower = *std::max_element(v.begin(), mid);
++    return 0.5 * (lower + upper);
++}
++
++} // namespace
++
++int fftSize(int sampleRate) {
++    return sampleRate <= 50000 ? 8192 : 16384;
++}
++
++int hopSize(int sampleRate) {
++    return sampleRate <= 50000 ? 1024 : 2048;
++}
++
++std::vector<int> bandOfBin(int fftSize, int sampleRate) {
++    std::vector<int> band(fftSize / 2 + 1, -1);
++    const double ratio = std::log(kHighHz / kLowHz);
++    for (int k = 0; k < static_cast<int>(band.size()); ++k) {
++        const double hz = static_cast<double>(k) * sampleRate / fftSize;
++        if (hz < kLowHz || hz >= kHighHz) {
++            continue;
++        }
++        const int b = static_cast<int>(std::floor(std::log(hz / kLowHz) / ratio * kBands));
++        band[k] = std::clamp(b, 0, kBands - 1);
++    }
++    return band;
++}
++
++Result detect(const std::vector<float>& bandPower,
++        int hop,
++        const std::vector<double>& beatFrames) {
++    Result result;
++    const int n = static_cast<int>(beatFrames.size()) - 1;
++    const int frames = static_cast<int>(bandPower.size()) / kBands;
++    if (n < 1 || n > kMaxBeats || frames < 1 || hop < 1) {
++        return result;
++    }
++
++    // --- Features: log spectrum per quarter beat ---------------------------------
++    constexpr int kDims = kSlotsPerBeat * kBands;
++    std::vector<double> mag(static_cast<size_t>(n) * kDims);
++    double maxMag = 0;
++    for (int b = 0; b < n; ++b) {
++        const double from = beatFrames[b];
++        const double to = beatFrames[b + 1];
++        for (int s = 0; s < kSlotsPerBeat; ++s) {
++            const double s0 = from + (to - from) * s / kSlotsPerBeat;
++            const double s1 = from + (to - from) * (s + 1) / kSlotsPerBeat;
++            int k0 = static_cast<int>(std::ceil(s0 / hop));
++            int k1 = static_cast<int>(std::ceil(s1 / hop));
++            k0 = std::clamp(k0, 0, frames - 1);
++            k1 = std::min(k1, frames);
++            if (k1 <= k0) {
++                k1 = k0 + 1;
++            }
++            double* pOut = &mag[static_cast<size_t>(b) * kDims + s * kBands];
++            for (int band = 0; band < kBands; ++band) {
++                double sum = 0;
++                for (int k = k0; k < k1; ++k) {
++                    sum += bandPower[static_cast<size_t>(k) * kBands + band];
++                }
++                pOut[band] = std::sqrt(std::max(0.0, sum / (k1 - k0)));
++                maxMag = std::max(maxMag, pOut[band]);
++            }
++        }
++    }
++    if (maxMag <= 0) {
++        return result;
++    }
++
++    // Range with sound
++    std::vector<double> beatDb(n);
++    double maxDb = -std::numeric_limits<double>::infinity();
++    for (int b = 0; b < n; ++b) {
++        double sum = 0;
++        for (int d = 0; d < kDims; ++d) {
++            sum += mag[static_cast<size_t>(b) * kDims + d];
++        }
++        beatDb[b] = 20 * std::log10(sum + 1e-12);
++        maxDb = std::max(maxDb, beatDb[b]);
++    }
++    std::vector<char> sound(n);
++    for (int b = 0; b < n; ++b) {
++        sound[b] = beatDb[b] > maxDb - kSoundRangeDb;
++        if (sound[b]) {
++            if (result.firstSoundBeat < 0) {
++                result.firstSoundBeat = b;
++            }
++            result.lastSoundBeat = b;
++        }
++    }
++    const int L = kBlockBeats;
++    if (n < 3 * L) {
++        return result;
++    }
++
++    // Beat vectors, each dimension centred over the track, unit length
++    std::vector<float> f(static_cast<size_t>(n) * kDims);
++    for (int d = 0; d < kDims; ++d) {
++        double mean = 0;
++        for (int b = 0; b < n; ++b) {
++            mean += std::log1p(100 * mag[static_cast<size_t>(b) * kDims + d] / maxMag);
++        }
++        mean /= n;
++        for (int b = 0; b < n; ++b) {
++            f[static_cast<size_t>(b) * kDims + d] = static_cast<float>(
++                    std::log1p(100 * mag[static_cast<size_t>(b) * kDims + d] / maxMag) -
++                    mean);
++        }
++    }
++    mag = {};
++    for (int b = 0; b < n; ++b) {
++        float* pRow = &f[static_cast<size_t>(b) * kDims];
++        double norm = 0;
++        for (int d = 0; d < kDims; ++d) {
++            norm += static_cast<double>(pRow[d]) * pRow[d];
++        }
++        const auto scale = static_cast<float>(1 / (std::sqrt(norm) + 1e-9));
++        for (int d = 0; d < kDims; ++d) {
++            pRow[d] *= scale;
++        }
++    }
++
++    // Beat similarity (upper triangle is enough: only lags >= L are used)
++    std::vector<float> sim(static_cast<size_t>(n) * n, 0.0f);
++    for (int i = 0; i < n; ++i) {
++        const float* pA = &f[static_cast<size_t>(i) * kDims];
++        for (int j = i + L; j < n; ++j) {
++            const float* pB = &f[static_cast<size_t>(j) * kDims];
++            float dot = 0;
++            for (int d = 0; d < kDims; ++d) {
++                dot += pA[d] * pB[d];
++            }
++            sim[static_cast<size_t>(i) * n + j] = dot;
++        }
++    }
++    f = {};
++
++    // --- Block similarity per lag, minus the lag's median -------------------------
++    // z[i * n + j]: block i against block j (both directions after scaling)
++    std::vector<float> z(static_cast<size_t>(n) * n, kMissing);
++    std::vector<double> all;
++    std::vector<double> prefix(n + 1);
++    std::vector<double> okValues;
++    for (int lag = L; lag < n - L; ++lag) {
++        const int diag = n - lag;
++        prefix[0] = 0;
++        for (int k = 0; k < diag; ++k) {
++            prefix[k + 1] = prefix[k] + sim[static_cast<size_t>(k) * n + k + lag];
++        }
++        const int blocks = diag - L + 1;
++        okValues.clear();
++        for (int k = 0; k < blocks; ++k) {
++            if (sound[k] && sound[k + lag]) {
++                okValues.push_back((prefix[k + L] - prefix[k]) / L);
++            }
++        }
++        if (okValues.size() < 8) {
++            continue;
++        }
++        std::vector<double> sorted = okValues;
++        const double base = median(&sorted);
++        for (int k = 0; k < blocks; ++k) {
++            if (sound[k] && sound[k + lag]) {
++                const double v = (prefix[k + L] - prefix[k]) / L - base;
++                z[static_cast<size_t>(k) * n + k + lag] = static_cast<float>(v);
++                all.push_back(v);
++            }
++        }
++    }
++    sim = {};
++    if (all.empty()) {
++        return result;
++    }
++    const double globalMedian = median(&all);
++    for (auto& v : all) {
++        v = std::abs(v - globalMedian);
++    }
++    const double globalSpread = median(&all) + 1e-3;
++    all = {};
++    for (int i = 0; i < n; ++i) {
++        for (int j = i + L; j < n; ++j) {
++            float& v = z[static_cast<size_t>(i) * n + j];
++            if (!std::isnan(v)) {
++                v = static_cast<float>((v - globalMedian) / globalSpread);
++                z[static_cast<size_t>(j) * n + i] = v;
++            }
++        }
++    }
++
++    // --- The block with the strongest repeats -------------------------------------
++    const int span = std::max(1, result.lastSoundBeat - result.firstSoundBeat);
++    std::vector<int> candidates;
++    std::vector<int> repeats;
++    for (int i = 0; i + L < n; ++i) {
++        const double pos = static_cast<double>(i - result.firstSoundBeat) / span;
++        if (pos < kEdgeStart || pos > kEdgeEnd) {
++            continue;
++        }
++        const float* pRow = &z[static_cast<size_t>(i) * n];
++        candidates.clear();
++        for (int j = 0; j < n; ++j) {
++            if (std::abs(j - i) >= L && !std::isnan(pRow[j]) && pRow[j] >= kMinRepeatScore) {
++                candidates.push_back(j);
++            }
++        }
++        std::stable_sort(candidates.begin(), candidates.end(), [pRow](int a, int b) {
++            return pRow[a] > pRow[b];
++        });
++        repeats.clear();
++        double score = 0;
++        for (int j : candidates) {
++            if (static_cast<int>(repeats.size()) == kMaxRepeats) {
++                break;
++            }
++            const bool apart = std::all_of(repeats.begin(), repeats.end(), [j, L](int q) {
++                return std::abs(j - q) >= L;
++            });
++            if (apart) {
++                repeats.push_back(j);
++                score += pRow[j];
++            }
++        }
++        if (score > result.score) {
++            result.score = score;
++            result.startBeat = i;
++            result.occurrences = repeats;
++        }
++    }
++    if (result.startBeat >= 0) {
++        result.occurrences.push_back(result.startBeat);
++        std::sort(result.occurrences.begin(), result.occurrences.end());
++    }
++    return result;
++}
++
++// --- Automatic hot cues ------------------------------------------------------------
++
++namespace {
++
++constexpr int kBeatsPerBar = 4;
++constexpr int kMinLoopBeats = 4 * kBeatsPerBar;
++
++class Planner {
++  public:
++    Planner(int beats, int firstDownbeat, const std::vector<Section>& sections)
++            : m_beats(beats),
++              m_phase(((firstDownbeat % kBeatsPerBar) + kBeatsPerBar) % kBeatsPerBar),
++              m_sections(sections) {
++    }
++
++    /// The nearest bar line
++    int nearestBar(int beat) const {
++        const int offset = beat - m_phase;
++        int bar = m_phase +
++                static_cast<int>(std::lround(static_cast<double>(offset) / kBeatsPerBar)) *
++                        kBeatsPerBar;
++        while (bar < 0) {
++            bar += kBeatsPerBar;
++        }
++        while (bar >= m_beats && bar - kBeatsPerBar >= 0) {
++            bar -= kBeatsPerBar;
++        }
++        return bar;
++    }
++
++    int barAtOrAfter(int beat) const {
++        int bar = nearestBar(beat);
++        if (bar < beat) {
++            bar += kBeatsPerBar;
++        }
++        return bar;
++    }
++
++    int barAtOrBefore(int beat) const {
++        int bar = nearestBar(beat);
++        if (bar > beat) {
++            bar -= kBeatsPerBar;
++        }
++        return std::max(bar, 0);
++    }
++
++    /// A section start within 2 bars, else the nearest bar line
++    int snap(int beat) const {
++        int best = -1;
++        for (const auto& section : m_sections) {
++            const int distance = std::abs(section.startBeat - beat);
++            if (distance <= 2 * kBeatsPerBar &&
++                    (best < 0 || distance < std::abs(best - beat))) {
++                best = section.startBeat;
++            }
++        }
++        return best >= 0 ? best : nearestBar(beat);
++    }
++
++  private:
++    const int m_beats;
++    const int m_phase;
++    const std::vector<Section>& m_sections;
++};
++
++} // namespace
++
++std::vector<PlannedCue> planCues(int beats,
++        int firstDownbeat,
++        const std::vector<Section>& sections,
++        const Result& chorus,
++        int loopBars) {
++    std::vector<PlannedCue> cues;
++    if (beats < kMinLoopBeats) {
++        return cues;
++    }
++    const Planner planner(beats, firstDownbeat, sections);
++    const int loopBeats = std::max(1, loopBars) * kBeatsPerBar;
++    int firstSound = 0;
++    int endOfSound = beats; // one past the last beat with sound
++    if (chorus.firstSoundBeat >= 0) {
++        firstSound = chorus.firstSoundBeat;
++        endOfSound = chorus.lastSoundBeat + 1;
++    } else if (!sections.empty()) {
++        firstSound = sections.front().startBeat;
++        endOfSound = sections.back().endBeat;
++    }
++    endOfSound = std::min(endOfSound, beats);
++
++    auto addLoop = [&](int hotCue, CueRole role, int start) {
++        const int end = std::min(start + loopBeats, endOfSound);
++        if (start < 0 || end - start < std::min(kMinLoopBeats, loopBeats)) {
++            return false;
++        }
++        cues.push_back(PlannedCue{hotCue, role, start, end});
++        return true;
++    };
++    auto taken = [&](int beat) {
++        return std::any_of(cues.begin(), cues.end(), [beat](const PlannedCue& cue) {
++            return cue.startBeat == beat;
++        });
++    };
++
++    // 1: intro, from the first downbeat with sound
++    const int intro = sections.empty()
++            ? planner.barAtOrAfter(firstSound)
++            : sections.front().startBeat;
++    addLoop(0, CueRole::Intro, intro);
++
++    // 2: chorus, the most repeated block, else the first Chorus section
++    // after the first one
++    int chorusStart = -1;
++    if (chorus.startBeat >= 0) {
++        chorusStart = planner.snap(chorus.startBeat);
++    } else {
++        for (size_t i = 1; i < sections.size(); ++i) {
++            if (sections[i].kind == SectionKind::Chorus) {
++                chorusStart = sections[i].startBeat;
++                break;
++            }
++        }
++    }
++    const bool chorusAdded = chorusStart >= 0 && !taken(chorusStart) &&
++            addLoop(1, CueRole::Chorus, chorusStart);
++    if (!chorusAdded) {
++        chorusStart = -1;
++    }
++
++    // 3: the first breakdown after the chorus (or the intro)
++    const int breakAfter = chorusStart >= 0 ? chorusStart : intro;
++    for (const auto& section : sections) {
++        if (section.kind == SectionKind::Break && section.startBeat > breakAfter &&
++                section.startBeat < endOfSound && !taken(section.startBeat)) {
++            cues.push_back(PlannedCue{2, CueRole::Break, section.startBeat, -1});
++            break;
++        }
++    }
++
++    // 4: another chorus: the last repeat at least a block away from the
++    // one on pad 2 (usually the last chorus, an earlier one if pad 2 has
++    // the last)
++    if (chorusStart >= 0) {
++        int other = -1;
++        auto consider = [&](int beat) {
++            if (std::abs(beat - chorusStart) >= kBlockBeats && beat > intro &&
++                    beat < endOfSound && !taken(beat)) {
++                other = beat;
++            }
++        };
++        if (chorus.occurrences.size() >= 2) {
++            for (int beat : chorus.occurrences) {
++                consider(planner.snap(beat));
++            }
++        } else {
++            for (const auto& section : sections) {
++                if (section.kind == SectionKind::Chorus) {
++                    consider(section.startBeat);
++                }
++            }
++        }
++        if (other >= 0) {
++            cues.push_back(PlannedCue{3, CueRole::OtherChorus, other, -1});
++        }
++    }
++
++    // 5: outro, from the last Outro section, else the last bars with sound
++    int outro = -1;
++    for (const auto& section : sections) {
++        if (section.kind == SectionKind::Outro) {
++            outro = section.startBeat;
++        }
++    }
++    if (outro < 0 || endOfSound - outro < kMinLoopBeats) {
++        outro = planner.barAtOrBefore(endOfSound - loopBeats);
++    }
++    // after every other cue, and not inside the intro loop
++    int latest = intro + loopBeats - 1;
++    for (const auto& cue : cues) {
++        latest = std::max(latest, cue.startBeat);
++    }
++    if (outro > latest && !taken(outro)) {
++        addLoop(4, CueRole::Outro, outro);
++    }
++    return cues;
++}
++
++} // namespace mixxx::chorusdetect
+diff --git a/src/analyzer/chorusdetector.h b/src/analyzer/chorusdetector.h
+new file mode 100644
+index 0000000..e219674
+--- /dev/null
++++ b/src/analyzer/chorusdetector.h
+@@ -0,0 +1,108 @@
++#pragma once
++
++#include <vector>
++
++/// DecksmithOS: finds the chorus of a track as the block of beats that
++/// comes back most strongly elsewhere in the track, and plans the automatic
++/// hot cues (intro, chorus, break, last chorus, outro) from it and from the
++/// track structure.
++///
++/// Repetition, not loudness: in hip-hop the beat loops under verses and
++/// choruses alike, so the loudest part is often not the hook, but a hook is
++/// sung (or rapped) the same way each time while verses differ. Features
++/// per beat are the log spectrum in kBands bands (300 Hz..5 kHz, where the
++/// voice is) for each quarter of the beat, so the rhythm of the words counts.
++/// The similarity of two blocks of kBlockBeats beats is the mean beat
++/// similarity along the diagonal; for each lag the median over the track is
++/// subtracted (a looped beat is similar to itself everywhere), then the
++/// values are put on one scale for the whole track (median and median
++/// absolute deviation; per-lag scales made the few blocks at the largest
++/// lags, typically intro against outro, look strongest). The chorus is the
++/// block, outside the first 8 % and the last 15 % of the sound, whose up to
++/// kMaxRepeats repeats (at least one block apart, above kMinRepeatScore)
++/// add up highest.
++///
++/// Tested in a Python prototype of exactly these steps against chorus
++/// lines found in synced lyrics: the answer starts inside a chorus for 57
++/// of 80 hip-hop / R&B / pop tracks (the loudest block: 31, random: 28)
++/// and 46 of 61 other tracks not used for tuning.
++namespace mixxx::chorusdetect {
++
++constexpr int kBands = 60;
++constexpr double kLowHz = 300;
++constexpr double kHighHz = 5000;
++constexpr int kSlotsPerBeat = 4;
++constexpr int kBlockBeats = 32;      // 8 bars of 4/4
++constexpr double kMinRepeatScore = 2.5;
++constexpr int kMaxRepeats = 3;
++constexpr double kEdgeStart = 0.08;  // of the range with sound
++constexpr double kEdgeEnd = 0.85;
++constexpr double kSoundRangeDb = 35;
++/// Tracks with more beats are skipped (memory: two n x n float matrices)
++constexpr int kMaxBeats = 1600;
++
++/// FFT size and hop for a sample rate: ~186 ms windows every ~23 ms.
++int fftSize(int sampleRate);
++int hopSize(int sampleRate);
++
++/// Band index of each FFT bin (size fftSize / 2 + 1), -1 outside the bands.
++std::vector<int> bandOfBin(int fftSize, int sampleRate);
++
++struct Result {
++    int startBeat = -1;           ///< chorus start (beat index), -1 if none
++    std::vector<int> occurrences; ///< start beats of it and its repeats, ascending
++    double score = 0;
++    int firstSoundBeat = -1;      ///< first and last beat with sound, -1 if
++    int lastSoundBeat = -1;       ///< too few beats to tell
++};
++
++/// bandPower: kBands mean powers per hop, frame k centred at sample k * hop.
++/// beatFrames: beat positions in samples (frames), ascending; beat i lasts
++/// from beatFrames[i] to beatFrames[i + 1].
++Result detect(const std::vector<float>& bandPower,
++        int hop,
++        const std::vector<double>& beatFrames);
++
++/// --- Automatic hot cues ---------------------------------------------------
++
++enum class CueRole {
++    Intro,      ///< loop
++    Chorus,     ///< loop
++    Break,      ///< hot cue
++    OtherChorus, ///< hot cue: another occurrence of the chorus
++    Outro,      ///< loop
++};
++
++enum class SectionKind {
++    Intro,
++    Chorus,
++    Break, ///< a breakdown (Down, Bridge)
++    Outro,
++    Other,
++};
++
++struct Section {
++    int startBeat;
++    int endBeat;
++    SectionKind kind;
++};
++
++struct PlannedCue {
++    int hotCue; ///< 0-based pad
++    CueRole role;
++    int startBeat;
++    int endBeat; ///< -1 for a hot cue without a loop
++};
++
++/// beats: number of beats; firstDownbeat: index of a downbeat (bars of 4
++/// beats from there); sections: the track structure in beat indices,
++/// ascending; chorus: detect()'s result; loopBars: length of the loops.
++/// Pads: 1 intro, 2 chorus, 3 break, 4 another chorus, 5 outro; a pad stays
++/// empty if its part was not found.
++std::vector<PlannedCue> planCues(int beats,
++        int firstDownbeat,
++        const std::vector<Section>& sections,
++        const Result& chorus,
++        int loopBars);
++
++} // namespace mixxx::chorusdetect
+diff --git a/src/library/dao/analysisdao.cpp b/src/library/dao/analysisdao.cpp
+index b7f8a93..581b3df 100644
+--- a/src/library/dao/analysisdao.cpp
++++ b/src/library/dao/analysisdao.cpp
+@@ -457,3 +457,21 @@ bool AnalysisDao::saveTrackStructure(TrackId trackId,
+     info.data = pStructure->toByteArray();
+     return saveAnalysis(&info);
+ }
++
++bool AnalysisDao::hasAutoCuesMarker(TrackId trackId) {
++    return trackId.isValid() &&
++            !getAnalysesForTrackByType(trackId, TYPE_DECKSMITHOS_AUTO_CUES).isEmpty();
++}
++
++bool AnalysisDao::saveAutoCuesMarker(TrackId trackId) {
++    if (!trackId.isValid() || hasAutoCuesMarker(trackId)) {
++        return trackId.isValid();
++    }
++    AnalysisInfo info;
++    info.trackId = trackId;
++    info.type = TYPE_DECKSMITHOS_AUTO_CUES;
++    info.description = QStringLiteral("DecksmithOS automatic hot cues placed");
++    info.version = QStringLiteral("1");
++    info.data = QByteArrayLiteral("1");
++    return saveAnalysis(&info);
++}
+diff --git a/src/library/dao/analysisdao.h b/src/library/dao/analysisdao.h
+index 8f747eb..88b8ef3 100644
+--- a/src/library/dao/analysisdao.h
++++ b/src/library/dao/analysisdao.h
+@@ -21,6 +21,9 @@ class AnalysisDao : public DAO {
+         // DecksmithOS: track structure (phrases, downbeat). A high number
+         // that upstream Mixxx will not use; Mixxx ignores unknown types.
+         TYPE_DECKSMITHOS_TRACK_STRUCTURE = 1001,
++        // DecksmithOS: the automatic hot cues were placed (or tried) once;
++        // the user's later changes, also deleting them all, are kept.
++        TYPE_DECKSMITHOS_AUTO_CUES = 1002,
+     };
+ 
+     struct AnalysisInfo {
+@@ -66,6 +69,10 @@ class AnalysisDao : public DAO {
+     bool saveTrackStructure(TrackId trackId,
+             const mixxx::TrackStructurePointer& pStructure);
+ 
++    /// DecksmithOS: whether the automatic hot cues were placed for the track
++    bool hasAutoCuesMarker(TrackId trackId);
++    bool saveAutoCuesMarker(TrackId trackId);
++
+   private:
+     QDir getAnalysisStoragePath() const;
+     QByteArray loadDataFromFile(const QString& fileName) const;
+diff --git a/src/test/chorusdetector_test.cpp b/src/test/chorusdetector_test.cpp
+new file mode 100644
+index 0000000..7020e86
+--- /dev/null
++++ b/src/test/chorusdetector_test.cpp
+@@ -0,0 +1,367 @@
++#include "analyzer/chorusdetector.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++#include <vector>
++
++#include "analyzer/analyzerautocues.h"
++#include "analyzer/analyzertrack.h"
++#include "analyzer/constants.h"
++#include "test/mixxxtest.h"
++#include "track/beats.h"
++#include "track/cue.h"
++#include "track/track.h"
++
++// DecksmithOS chorus detection and automatic hot cues. These tests use
++// synthetic audio: a looped "beat" everywhere, different "vocals" in each
++// verse, the same "vocals" in each chorus. They check the mechanics, not
++// the results on real music (those were measured with the Python
++// prototype, see analyzer/chorusdetector.h).
++
++namespace {
++
++namespace cd = mixxx::chorusdetect;
++
++constexpr int kSampleRate = 44100;
++constexpr int kFramesPerBeat = kSampleRate / 2; // 120 BPM
++
++unsigned nextRandom(unsigned* pSeed) {
++    *pSeed = *pSeed * 1103515245 + 12345;
++    return (*pSeed >> 16) & 0x7fff;
++}
++
++double randomHz(unsigned* pSeed) {
++    // 350 Hz .. 4.5 kHz, inside the analysed bands
++    return 350 * std::pow(4500.0 / 350, nextRandom(pSeed) / 32767.0);
++}
++
++enum class Part {
++    Beat,   ///< the loop only (intro, outro)
++    Verse,  ///< loop + vocals never heard again
++    Chorus, ///< loop + the same vocals each time
++};
++
++struct Block {
++    int beats;
++    Part part;
++};
++
++// intro 0, verse 32, chorus 64, verse 96, chorus 128, verse 160, chorus 192,
++// outro 224..256
++const std::vector<Block> kSong{
++        {32, Part::Beat},
++        {32, Part::Verse},
++        {32, Part::Chorus},
++        {32, Part::Verse},
++        {32, Part::Chorus},
++        {32, Part::Verse},
++        {32, Part::Chorus},
++        {32, Part::Beat},
++};
++
++/// Mono samples of kSong: per quarter beat a few sines
++std::vector<float> makeSong() {
++    std::vector<float> out;
++    unsigned verseSeed = 99;
++    int beat = 0;
++    for (const auto& block : kSong) {
++        for (int b = 0; b < block.beats; ++b, ++beat) {
++            for (int slot = 0; slot < 4; ++slot) {
++                std::vector<double> hz;
++                // the loop: a 1-beat pattern of the same 2 tones per slot
++                unsigned loopSeed = 1000 + slot;
++                hz.push_back(randomHz(&loopSeed));
++                hz.push_back(randomHz(&loopSeed));
++                if (block.part == Part::Chorus) {
++                    unsigned chorusSeed = 5000 + b * 4 + slot;
++                    hz.push_back(randomHz(&chorusSeed));
++                    hz.push_back(randomHz(&chorusSeed));
++                } else if (block.part == Part::Verse) {
++                    hz.push_back(randomHz(&verseSeed));
++                    hz.push_back(randomHz(&verseSeed));
++                }
++                // slots of 5512 or 5513 frames, so that beats stay on the grid
++                const size_t slotEnd =
++                        static_cast<size_t>(beat * 4 + slot + 1) * kFramesPerBeat / 4;
++                while (out.size() < slotEnd) {
++                    const double t = static_cast<double>(out.size()) / kSampleRate;
++                    double x = 0;
++                    for (double h : hz) {
++                        x += 0.08 * std::sin(2 * std::numbers::pi * h * t);
++                    }
++                    out.push_back(static_cast<float>(x));
++                }
++            }
++        }
++    }
++    return out;
++}
++
++/// Beat positions of a 120 BPM grid from frame 0
++std::vector<double> beatFrames(int beats) {
++    std::vector<double> frames;
++    for (int b = 0; b <= beats; ++b) {
++        frames.push_back(static_cast<double>(b) * kFramesPerBeat);
++    }
++    return frames;
++}
++
++} // namespace
++
++TEST(ChorusDetectorTest, BandsCoverTheVoiceRange) {
++    const auto band = cd::bandOfBin(8192, kSampleRate);
++    ASSERT_EQ(8192 / 2 + 1, static_cast<int>(band.size()));
++    EXPECT_EQ(-1, band[0]);
++    // 300 Hz = bin 55.7: first band from bin 56
++    EXPECT_EQ(-1, band[55]);
++    EXPECT_EQ(0, band[56]);
++    // 5 kHz = bin 928.8
++    EXPECT_EQ(cd::kBands - 1, band[928]);
++    EXPECT_EQ(-1, band[929]);
++    EXPECT_EQ(8192, cd::fftSize(44100));
++    EXPECT_EQ(16384, cd::fftSize(96000));
++}
++
++TEST(ChorusDetectorTest, TooFewBeats) {
++    std::vector<float> bands(100 * cd::kBands, 1.0f);
++    const auto result = cd::detect(bands, 1024, beatFrames(4));
++    EXPECT_EQ(-1, result.startBeat);
++    EXPECT_EQ(0, result.firstSoundBeat);
++    EXPECT_EQ(3, result.lastSoundBeat);
++    EXPECT_EQ(-1, cd::detect({}, 1024, beatFrames(4)).firstSoundBeat);
++}
++
++TEST(ChorusDetectorTest, SilenceIsNotSound) {
++    // 10 silent beats, then constant sound: no chorus (nothing differs),
++    // sound from beat 10
++    const int hopsPerBeat = kFramesPerBeat / 1024;
++    std::vector<float> bands;
++    for (int b = 0; b < 120; ++b) {
++        for (int h = 0; h < hopsPerBeat; ++h) {
++            for (int k = 0; k < cd::kBands; ++k) {
++                bands.push_back(b < 10 ? 0.0f : 1.0f);
++            }
++        }
++    }
++    // beats at hop multiples, so that each beat has whole hops
++    std::vector<double> beats;
++    for (int b = 0; b <= 120; ++b) {
++        beats.push_back(static_cast<double>(b) * hopsPerBeat * 1024);
++    }
++    const auto result = cd::detect(bands, 1024, beats);
++    EXPECT_EQ(10, result.firstSoundBeat);
++    EXPECT_EQ(119, result.lastSoundBeat);
++}
++
++// --- planCues ------------------------------------------------------------------------
++
++TEST(AutoCuePlanTest, FromChorusAndSections) {
++    // 64 bars; downbeat on beat 2; sections on the downbeat grid
++    const std::vector<cd::Section> sections{
++            {2, 34, cd::SectionKind::Intro},
++            {34, 98, cd::SectionKind::Other},
++            {98, 130, cd::SectionKind::Chorus},
++            {130, 162, cd::SectionKind::Break},
++            {162, 226, cd::SectionKind::Chorus},
++            {226, 256, cd::SectionKind::Outro},
++    };
++    cd::Result chorus;
++    chorus.startBeat = 97;                  // a beat early: snaps to the section
++    chorus.occurrences = {97, 163, 195};    // the last one to the bar
++    chorus.firstSoundBeat = 0;
++    chorus.lastSoundBeat = 255;
++    const auto cues = cd::planCues(256, 2, sections, chorus, 8);
++    ASSERT_EQ(5u, cues.size());
++    EXPECT_EQ(0, cues[0].hotCue);
++    EXPECT_EQ(cd::CueRole::Intro, cues[0].role);
++    EXPECT_EQ(2, cues[0].startBeat);
++    EXPECT_EQ(34, cues[0].endBeat);
++    EXPECT_EQ(1, cues[1].hotCue);
++    EXPECT_EQ(98, cues[1].startBeat);
++    EXPECT_EQ(130, cues[1].endBeat);
++    EXPECT_EQ(2, cues[2].hotCue);
++    EXPECT_EQ(cd::CueRole::Break, cues[2].role);
++    EXPECT_EQ(130, cues[2].startBeat);
++    EXPECT_EQ(-1, cues[2].endBeat);
++    EXPECT_EQ(3, cues[3].hotCue);
++    EXPECT_EQ(cd::CueRole::OtherChorus, cues[3].role);
++    EXPECT_EQ(194, cues[3].startBeat); // 195 to the nearest bar line
++    EXPECT_EQ(4, cues[4].hotCue);
++    EXPECT_EQ(226, cues[4].startBeat);
++    EXPECT_EQ(256, cues[4].endBeat); // the loop stops at the end of the sound
++}
++
++TEST(AutoCuePlanTest, LoopLengthAndNoSections) {
++    cd::Result chorus;
++    chorus.startBeat = 128;
++    chorus.occurrences = {64, 128};
++    chorus.firstSoundBeat = 1;
++    chorus.lastSoundBeat = 299;
++    const auto cues = cd::planCues(300, 0, {}, chorus, 16);
++    ASSERT_EQ(4u, cues.size());
++    EXPECT_EQ(cd::CueRole::Intro, cues[0].role);
++    EXPECT_EQ(4, cues[0].startBeat); // first bar line with sound
++    EXPECT_EQ(68, cues[0].endBeat);  // 16 bars
++    EXPECT_EQ(cd::CueRole::Chorus, cues[1].role);
++    EXPECT_EQ(128, cues[1].startBeat);
++    EXPECT_EQ(192, cues[1].endBeat);
++    // the other occurrence is earlier: still on pad 4
++    EXPECT_EQ(cd::CueRole::OtherChorus, cues[2].role);
++    EXPECT_EQ(64, cues[2].startBeat);
++    // no Outro section: the last 16 bars with sound
++    EXPECT_EQ(cd::CueRole::Outro, cues[3].role);
++    EXPECT_EQ(236, cues[3].startBeat);
++    EXPECT_EQ(300, cues[3].endBeat);
++}
++
++TEST(AutoCuePlanTest, ChorusFromSectionsWithoutDetection) {
++    const std::vector<cd::Section> sections{
++            {0, 32, cd::SectionKind::Intro},
++            {32, 64, cd::SectionKind::Chorus},
++            {64, 96, cd::SectionKind::Other},
++            {96, 128, cd::SectionKind::Chorus},
++            {128, 160, cd::SectionKind::Outro},
++    };
++    cd::Result none;
++    const auto cues = cd::planCues(160, 0, sections, none, 8);
++    ASSERT_EQ(4u, cues.size());
++    EXPECT_EQ(cd::CueRole::Chorus, cues[1].role);
++    EXPECT_EQ(32, cues[1].startBeat);
++    EXPECT_EQ(cd::CueRole::OtherChorus, cues[2].role);
++    EXPECT_EQ(96, cues[2].startBeat);
++    EXPECT_EQ(cd::CueRole::Outro, cues[3].role);
++    EXPECT_EQ(128, cues[3].startBeat);
++}
++
++TEST(AutoCuePlanTest, ShortTrack) {
++    cd::Result none;
++    none.firstSoundBeat = 0;
++    none.lastSoundBeat = 39;
++    const auto cues = cd::planCues(40, 0, {}, none, 8);
++    // an intro loop; an outro would start inside it
++    ASSERT_EQ(1u, cues.size());
++    EXPECT_EQ(cd::CueRole::Intro, cues[0].role);
++    EXPECT_TRUE(cd::planCues(8, 0, {}, none, 8).empty());
++}
++
++// --- The analyzer on synthetic audio ---------------------------------------------------
++
++class AnalyzerAutoCuesTest : public MixxxTest {
++  protected:
++    void SetUp() override {
++        const std::vector<float> mono = makeSong();
++        m_frames = static_cast<SINT>(mono.size());
++        m_samples.resize(mono.size() * 2);
++        for (size_t i = 0; i < mono.size(); ++i) {
++            m_samples[2 * i] = mono[i];
++            m_samples[2 * i + 1] = mono[i];
++        }
++        m_pTrack = Track::newTemporary();
++        m_pTrack->setAudioProperties(mixxx::audio::ChannelCount(2),
++                mixxx::audio::SampleRate(kSampleRate),
++                mixxx::audio::Bitrate(),
++                mixxx::Duration::fromSeconds(static_cast<double>(m_frames) / kSampleRate));
++        m_pTrack->trySetBeats(mixxx::Beats::fromConstTempo(
++                mixxx::audio::SampleRate(kSampleRate),
++                mixxx::audio::kStartFramePos,
++                mixxx::Bpm(120)));
++    }
++
++    bool initialize(AnalyzerAutoCues* pAnalyzer) {
++        return pAnalyzer->initialize(AnalyzerTrack(m_pTrack),
++                mixxx::audio::SampleRate(kSampleRate),
++                m_frames);
++    }
++
++    void analyze() {
++        AnalyzerAutoCues analyzer(config(), nullptr);
++        ASSERT_TRUE(initialize(&analyzer));
++        constexpr SINT kChunk = mixxx::kAnalysisSamplesPerChunk;
++        for (SINT i = 0; i < static_cast<SINT>(m_samples.size()); i += kChunk) {
++            ASSERT_TRUE(analyzer.processSamples(&m_samples[i],
++                    std::min(kChunk, static_cast<SINT>(m_samples.size()) - i)));
++        }
++        analyzer.storeResults(m_pTrack);
++        analyzer.cleanup();
++    }
++
++    CuePointer hotCue(int index) const {
++        for (const auto& pCue : m_pTrack->getCuePoints()) {
++            if (pCue->getHotCue() == index) {
++                return pCue;
++            }
++        }
++        return CuePointer();
++    }
++
++    static int beatOf(mixxx::audio::FramePos pos) {
++        return static_cast<int>(std::lround(pos.value() / kFramesPerBeat));
++    }
++
++    TrackPointer m_pTrack;
++    SINT m_frames;
++    std::vector<CSAMPLE> m_samples;
++};
++
++TEST_F(AnalyzerAutoCuesTest, FindsTheRepeatedChorus) {
++    analyze();
++    const CuePointer pIntro = hotCue(0);
++    ASSERT_TRUE(pIntro);
++    EXPECT_EQ(mixxx::CueType::Loop, pIntro->getType());
++    EXPECT_EQ(QStringLiteral("Intro"), pIntro->getLabel());
++    EXPECT_EQ(0, beatOf(pIntro->getPosition()));
++    EXPECT_EQ(32, beatOf(pIntro->getEndPosition()));
++
++    const CuePointer pChorus = hotCue(1);
++    ASSERT_TRUE(pChorus);
++    EXPECT_EQ(mixxx::CueType::Loop, pChorus->getType());
++    EXPECT_EQ(QStringLiteral("Chorus"), pChorus->getLabel());
++    const int chorus = beatOf(pChorus->getPosition());
++    EXPECT_TRUE(chorus == 64 || chorus == 128 || chorus == 192) << chorus;
++    EXPECT_EQ(chorus + 32, beatOf(pChorus->getEndPosition()));
++
++    EXPECT_FALSE(hotCue(2)); // no structure, so no breakdown
++
++    const CuePointer pOther = hotCue(3);
++    ASSERT_TRUE(pOther);
++    EXPECT_EQ(mixxx::CueType::HotCue, pOther->getType());
++    const int other = beatOf(pOther->getPosition());
++    EXPECT_TRUE(other == 64 || other == 128 || other == 192) << other;
++    EXPECT_NE(chorus, other);
++
++    const CuePointer pOutro = hotCue(4);
++    ASSERT_TRUE(pOutro);
++    EXPECT_EQ(mixxx::CueType::Loop, pOutro->getType());
++    EXPECT_EQ(224, beatOf(pOutro->getPosition()));
++}
++
++TEST_F(AnalyzerAutoCuesTest, NotTwiceAndNotOverTheDjsCues) {
++    analyze();
++    AnalyzerAutoCues again(config(), nullptr);
++    EXPECT_FALSE(initialize(&again)); // the track has hot cues now
++
++    m_pTrack->setCuePoints({});
++    m_pTrack->createAndAddCue(mixxx::CueType::HotCue,
++            6,
++            mixxx::audio::FramePos(1000),
++            mixxx::audio::kInvalidFramePos);
++    AnalyzerAutoCues withDjCue(config(), nullptr);
++    EXPECT_FALSE(initialize(&withDjCue));
++}
++
++TEST_F(AnalyzerAutoCuesTest, DisabledByConfig) {
++    config()->setValue(ConfigKey("[Library]", "AutoCues"), false);
++    AnalyzerAutoCues analyzer(config(), nullptr);
++    EXPECT_FALSE(initialize(&analyzer));
++}
++
++TEST_F(AnalyzerAutoCuesTest, LoopBarsFromConfig) {
++    config()->setValue(ConfigKey("[Library]", "AutoCueLoopBars"), 4);
++    analyze();
++    const CuePointer pIntro = hotCue(0);
++    ASSERT_TRUE(pIntro);
++    EXPECT_EQ(16, beatOf(pIntro->getEndPosition()));
++}
