@@ -474,10 +474,10 @@ index 2203cc5..dc29456 100644
      DEBUG_ASSERT(!m_analyzers.empty());
 diff --git a/src/analyzer/chorusdetector.cpp b/src/analyzer/chorusdetector.cpp
 new file mode 100644
-index 0000000..8af98c3
+index 0000000..fef1b9a
 --- /dev/null
 +++ b/src/analyzer/chorusdetector.cpp
-@@ -0,0 +1,447 @@
+@@ -0,0 +1,450 @@
 +#include "analyzer/chorusdetector.h"
 +
 +#include <algorithm>
@@ -488,7 +488,10 @@ index 0000000..8af98c3
 +
 +namespace {
 +
-+constexpr float kMissing = std::numeric_limits<float>::quiet_NaN();
++/// No value (no NaN: Mixxx is compiled with -ffast-math, which may assume
++/// that NaNs do not exist; with a NaN marker no chorus was found on arm64)
++constexpr float kMissing = -1e30f;
++constexpr float kValid = -1e29f;
 +
 +/// Median like numpy's (mean of the two middle values for an even count).
 +double median(std::vector<double>* pValues) {
@@ -685,7 +688,7 @@ index 0000000..8af98c3
 +    for (int i = 0; i < n; ++i) {
 +        for (int j = i + L; j < n; ++j) {
 +            float& v = z[static_cast<size_t>(i) * n + j];
-+            if (!std::isnan(v)) {
++            if (v > kValid) {
 +                v = static_cast<float>((v - globalMedian) / globalSpread);
 +                z[static_cast<size_t>(j) * n + i] = v;
 +            }
@@ -704,7 +707,7 @@ index 0000000..8af98c3
 +        const float* pRow = &z[static_cast<size_t>(i) * n];
 +        candidates.clear();
 +        for (int j = 0; j < n; ++j) {
-+            if (std::abs(j - i) >= L && !std::isnan(pRow[j]) && pRow[j] >= kMinRepeatScore) {
++            if (std::abs(j - i) >= L && pRow[j] >= kMinRepeatScore) {
 +                candidates.push_back(j);
 +            }
 +        }
