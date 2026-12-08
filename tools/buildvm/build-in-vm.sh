@@ -66,7 +66,12 @@ git -C "${REPO_DIR}" update-ref "${ref}" "${commit}"
 bundle="$(mktemp)"
 git -C "${REPO_DIR}" bundle create -q "${bundle}" "${ref}" --tags
 git -C "${REPO_DIR}" update-ref -d "${ref}"
-vm_ssh 'rm -rf ~/src ~/src.bundle'
+# The previous build's pi-gen work tree belongs to root; never delete
+# through a mount left by an interrupted build
+vm_ssh 'if findmnt -rn -o TARGET | grep -q "^${HOME}/src/"; then
+    echo "mounts left under ~/src (an interrupted build?): restart the VM" >&2; exit 1
+  fi
+  sudo rm -rf ~/src ~/src.bundle' || vm_die "cannot clear the previous build in the VM"
 vm_ssh 'cat > ~/src.bundle' < "${bundle}"
 rm -f "${bundle}"
 # git clone takes only branches and tags from a bundle: fetch the ref by name
