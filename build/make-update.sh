@@ -40,6 +40,9 @@ log() { echo "make-update: $*"; }
 
 [[ -f "${IMAGE}" ]] || die "image not found: ${IMAGE}"
 [[ "${UNSIGNED}" == 1 || -f "${SIGN_KEY}" ]] || die "signing key not found: ${SIGN_KEY}"
+# losetup is in /usr/sbin, which a non-root user's PATH may lack (it runs
+# through sudo anyway)
+PATH="${PATH}:/usr/sbin:/sbin"
 for t in zstd ssh-keygen tar sha256sum losetup; do
   command -v "${t}" >/dev/null || die "missing tool: ${t}"
 done

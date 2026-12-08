@@ -38,6 +38,14 @@ out_dir="${REPO_DIR}/build/output-vm/${profile}"
 mkdir -p "${out_dir}"
 log_file="${out_dir}/build-${short}.log"
 
+# One build at a time in the VM (shared with mixxx-in-vm.sh)
+mkdir -p "${VM_DIR}"
+exec 9>"${VM_DIR}/build.lock"
+if ! flock -n 9; then
+  vm_log "another build is using the VM: waiting"
+  flock 9
+fi
+
 was_running=0
 [[ "$("${SCRIPT_DIR}/vm.sh" status)" == running ]] && was_running=1
 finish() {
