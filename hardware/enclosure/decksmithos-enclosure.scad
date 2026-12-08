@@ -31,7 +31,7 @@
 // template_display / template_board (holes) first; check bracket_face.
 
 /* [Part] */
-part = "assembly"; // [assembly, body, tray, body_left, body_right, tray_left, tray_right, tray_splice, tongue, sw1_pin, template_rim, template_board, template_display]
+part = "assembly"; // [assembly, body, tray, body_left, body_right, tray_left, tray_right, tray_splice, tongue, sw1_pin, logo_diffuser, logo_lightbox, template_rim, template_board, template_display]
 
 /* [Screen] */
 tilt = 24;              // screen tilt from horizontal (XDJ-RX3 ~24 deg, estimated)
@@ -79,9 +79,27 @@ tongue_t = 3;           // thickness under the controller (clearance there ~5-6 
 tongue_gap_t = 6;       // thickness of the part between enclosure and controller
 
 /* [Power button] */
-button_d = 12;          // panel push button (normally open) in the left wall, wired to J2 pins 13-14; 0 = none
+button_d = 0;           // panel push button (normally open) in the left wall, wired to J2 pins 13-14
+                        // (12 for a 12 mm button); 0 = none: sw1_pin presses the board's own button
 button_y = 52;          // its position on the left wall (depth, height)
 button_z = 45;
+
+/* [Back logo, lit from inside] */
+// The logo (logo/logo.scad: logo2d() and logo_size; made by logo/make-logo.sh,
+// logo/logo.svg is the same to look at) is cut through the back
+// wall, which faces the audience; a light box with LEDs sits behind it, a thin
+// diffuser between the two. Thin bridges in the letters hold their counters.
+logo = true;
+logo_x = 134.6;         // centre, from the left outer face (as the DJ sees it): right of the
+                        // fan, so left of it as the audience sees it
+logo_z = 49;            // centre height: above the ports, below the display
+lightbox_d = 9;         // light box depth (back plate included): LEDs about 7 mm from the diffuser
+diffuser_t = 0.8;       // 4 layers of natural/white PETG
+lb_wall = 2;
+lb_margin = 2.5;        // logo to the light box's inner wall
+rib_t = 2.4;            // ribs either side of the light box (they locate it; glue it to them)
+
+include <logo/logo.scad>   // logo2d(), centred, and logo_size
 
 /* [Print] */
 wall = 3;
@@ -144,11 +162,22 @@ function by2y(by) = board_back - by;
 
 brackets = [for (sx = [-1, 1], sy = [-1, 1]) [glass_w / 2 + sx * disp_holes_dx / 2, glass_d / 2 + sy * disp_holes_dy / 2]];
 
+lb_w = logo_size[0] + 2 * (lb_margin + lb_wall);   // light box and diffuser, outer
+lb_h = logo_size[1] + 2 * (lb_margin + lb_wall);
+lb_depth = diffuser_t + lightbox_d;                  // inner back wall face to the box's back
+lb_z0 = logo_z - lb_h / 2;
+
+// display's underside (metal back) height at a plan depth y
+function disp_z_at(y) = let(w = -disp_depth, v = (y - G0[1] + w * st) / ct) G0[2] + v * st + w * ct;
+
 // Clearance report (shown in the console)
 disp_low_front = gz(metal_front, -disp_depth);
 echo(str("body ", body_w, " x ", body_d, " mm, rim front ", gz(-rim_out, rim_above), " back ", gz(glass_d + rim_out, rim_above),
          "; display lowest at the front ", disp_low_front, " (board top ", pcb_top, ")"));
 echo(str("display back at the back wall: ", body_d - wall - gy(glass_d - metal_front, -disp_depth), " mm clearance"));
+if (logo) echo(str("logo light box: x ", logo_x - lb_w / 2, "..", logo_x + lb_w / 2, ", z ", lb_z0, "..", lb_z0 + lb_h,
+                   "; display above its inner edge: ", disp_z_at(body_d - wall - lb_depth) - (lb_z0 + lb_h), " mm",
+                   "; fan edge to the left rib: ", logo_x - lb_w / 2 - rib_t - (fan_x + fan / 2), " mm"));
 
 // ---------------------------------------------------------------------------
 module gframe() { translate(G0) rotate([tilt, 0, 0]) children(); }
@@ -219,8 +248,11 @@ module tongue_bosses() {
 // Joint blocks for the split body: on the front and back walls, across the cut.
 joints = [[wall, 18], [body_d - wall - 9, 40]];   // [y of the block's wall side, z bottom]
 joint_half = 9;         // block width either side of the cut
+// With the logo, the back block would sit where the light box goes: only the
+// front block is made, and the light box glued across the cut joins the back.
+function joints_used() = logo ? [joints[0]] : joints;
 module joint_blocks(which) { // "left" or "right"
-    for (j = joints) {
+    for (j = joints_used()) {
         y0 = j[0] == wall ? wall - 1 : j[0];
         x0 = which == "left" ? mid - joint_half : mid;
         hull() {
@@ -231,7 +263,7 @@ module joint_blocks(which) { // "left" or "right"
     }
 }
 module joint_holes(which) {
-    for (j = joints) {
+    for (j = joints_used()) {
         y = j[0] == wall ? wall + 4.5 : body_d - wall - 4.5;
         z = j[1] + 7;
         if (which == "left") {
@@ -263,6 +295,7 @@ module body_solid(which) {
             plan_prism(tray_t);
         }
         for (b = brackets) rail(b);
+        if (logo) logo_ribs();
         tray_bosses();
         tongue_bosses();
         if (which != "all") joint_blocks(which);
@@ -285,6 +318,9 @@ module body_holes(which) {
     translate([bx2x(sw1[0]), -1, pcb_top + sw1_h]) rotate([-90, 0, 0]) cylinder(d = 4.4, h = wall + 2);
     // external power button, left wall
     if (button_d > 0) translate([-1, button_y, button_z]) rotate([0, 90, 0]) cylinder(d = button_d, h = wall + 2);
+    // the logo, through the back wall, reading correctly from behind
+    if (logo) translate([logo_x, body_d + 1, logo_z]) mirror([1, 0, 0]) rotate([90, 0, 0])
+        linear_extrude(wall + 2) logo2d();
     // fan grille (vertical slots inside a circle) and screw holes, back wall
     translate([fan_x, body_d + 1, fan_z]) rotate([90, 0, 0]) {
         intersection() {
@@ -307,6 +343,32 @@ module body_part(which) { // "all", "left", "right"
         if (which == "left") translate([-50, -50, -50]) cube([mid + 50, 400, 400]);
         else if (which == "right") translate([mid, -50, -50]) cube([body_w, 400, 400]);
         else translate([-50, -50, -50]) cube([400, 400, 400]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Back logo: ribs on the inside of the back wall either side of the light box,
+// the diffuser (printed flat, natural or white PETG) and the light box (open
+// towards the wall; a 5 V LED strip on the inside of its back plate, its wires
+// through the hole). Glue the box to the ribs (a drop of CA at each end).
+module logo_ribs() {
+    for (x = [logo_x - lb_w / 2 - rib_t, logo_x + lb_w / 2])
+        hull() {
+            // full depth above, a 45 degree underside down to the wall
+            translate([x, body_d - wall - lb_depth, lb_z0 + lb_depth]) cube([rib_t, lb_depth + 0.01, lb_h - lb_depth]);
+            translate([x, body_d - wall - 0.01, lb_z0]) cube([rib_t, 0.02, lb_h]);
+        }
+}
+module logo_diffuser() {
+    // 0.2 mm smaller than the box, so that it drops between the ribs
+    translate([0.1, 0.1, 0]) cube([lb_w - 0.2, lb_h - 0.2, diffuser_t]);
+}
+module logo_lightbox() {
+    difference() {
+        cube([lb_w - 0.2, lb_h - 0.2, lightbox_d]);
+        translate([lb_wall, lb_wall, 1.6]) cube([lb_w - 0.2 - 2 * lb_wall, lb_h - 0.2 - 2 * lb_wall, lightbox_d]);
+        // LED wires
+        translate([lb_wall + 6, lb_h / 2, -1]) cylinder(d = 5, h = 4);
     }
 }
 
@@ -434,6 +496,8 @@ else if (part == "tray_right") tray_part("right");
 else if (part == "tray_splice") tray_splice();
 else if (part == "tongue") tongue();
 else if (part == "sw1_pin") sw1_pin();
+else if (part == "logo_diffuser") logo_diffuser();
+else if (part == "logo_lightbox") logo_lightbox();
 else if (part == "template_rim") template_rim();
 else if (part == "template_board") template_board();
 else if (part == "template_display") template_display();

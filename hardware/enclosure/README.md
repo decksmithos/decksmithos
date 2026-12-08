@@ -16,6 +16,13 @@ board, its NVMe and its RTC battery are reachable without touching the
 display. A 40 mm fan at the back pulls air in through the tray and the low
 side slots (taller at the front, lower towards the back, under the display rails).
 
+The back wall faces the audience. Beside the fan, the DecksmithOS logo is cut
+through it (80 x 28 mm: the waveform and the name; `logo/`) and lit from
+inside: a thin diffuser behind the cut-out, a small light box with a 5 V LED
+strip behind that. Thin bridges hold the letters' counters (two diagonal ones
+in D and O, one vertical in the e's bar), so nothing falls out of the wall;
+they print as 45 degree overhangs with the body standing.
+
 **Status: second draft, not printed yet.** Hole and connector positions come
 from the official design files (see Sources); the display from its mechanical
 drawing (glass, metal back 168.55 x 99.71 with 6.45 mm of glass on the left,
@@ -28,7 +35,9 @@ templates first and check them against the real board and display.
 |---|---|---|---|
 | `body` | 191 x 112 x 92 | 220+ (Ender 3) | walls, glass pocket, display rails, fan grille, ports at the back |
 | `tray` | 191 x 112 x 8 | 220+ | bottom with the board standoffs, intake vents, feet recesses |
-| `body_left`, `body_right` | 96 x 112 x 92 | 180 (A1 mini) | the body in two halves, joined by two M3 screws |
+| `logo_diffuser` | 88 x 37 x 0.8 | any | natural or white PETG, behind the logo |
+| `logo_lightbox` | 88 x 37 x 9 | any | holds the LED strip; glued between the two ribs behind the logo |
+| `body_left`, `body_right` | 96 x 112 x 92 | 180 (A1 mini) | the body in two halves, joined by M3 screws (with the logo: the front joint only, the glued light box spans the back) |
 | `tray_left`, `tray_right` | 96 x 112 x 8 | 180 | the tray in two halves |
 | `tray_splice` (x2) | 22 x 14 x 1.6 | any | joins the tray halves underneath |
 | `tongue` | 80 x 145 x 16 | any | 3 mm under the controller, 6 mm across the RCA gap, flange to the body |
@@ -37,11 +46,20 @@ templates first and check them against the real board and display.
 | `template_board` | 150 x 86 x 1.6 | any | test print: board mounting holes |
 | `template_display` | 154 x 85 x 1.6 | any | test print: display bracket holes |
 
-Export all STL files:
+Export the STL files:
 
 ```sh
-hardware/enclosure/export.sh            # writes hardware/enclosure/stl/ (not in git)
+hardware/enclosure/export.sh            # one-piece body and tray, logo parts, templates
+hardware/enclosure/export.sh --split    # also the split parts for 180 mm beds
+hardware/enclosure/export.sh body       # one part
 ```
+
+They go to `hardware/enclosure/stl/` (not in git). The logo is made by
+`logo/make-logo.sh` (OpenSCAD, Python 3, the Quicksand font) from
+`logo/logo-src.scad`: it finds the letters' counters, adds their bridges
+(`logo/make-bridges.py`) and writes `logo/logo.scad`, which the enclosure
+includes, and `logo/logo.svg` to look at. Both are committed: the enclosure
+does not need the font.
 
 ## Print settings
 
@@ -51,6 +69,9 @@ hardware/enclosure/export.sh            # writes hardware/enclosure/stl/ (not in
 - The body prints as it stands (open bottom on the bed, rim on top), no
   supports: the rails under the display brackets have 45 degree undersides.
 - The tray prints as it is (standoffs up).
+- The logo diffuser: flat, natural or white PETG, 0.8 mm (4 layers), 100 %
+  infill; thinner lets more light through, thicker hides the LEDs better.
+- The light box prints as it is (back plate on the bed, open side up).
 
 ## Other parts
 
@@ -67,10 +88,15 @@ hardware/enclosure/export.sh            # writes hardware/enclosure/stl/ (not in
 - A 40 mm 5 V PWM fan with a 4-pin JST-SH plug (as for the Pi 5), to J14,
   with 4 screws through the back wall. `dtparam=cooling_fan=on` in the image
   lets the kernel run it by the SoC temperature.
-- A 12 mm momentary push button (normally open) and two Dupont jumper wires
-  to the board's J2 pins 13-14 ("Wake/shutdown button", CM5IO datasheet,
-  section 5.1). It acts like the board's own power button: a short press
-  opens the DecksmithOS system menu, a long press powers off.
+- Power button: `sw1_pin` pushes the board's own button through the small
+  hole in the front wall (beside the tongue): a short press opens the
+  DecksmithOS system menu, a long press powers off. A panel button on the left
+  wall is optional (`button_d = 12` for a 12 mm normally open button, two
+  Dupont wires to J2 pins 13-14, CM5IO datasheet section 5.1); off by default.
+- Logo light: a 5 V LED strip about 80 mm long (COB for an even glow, or
+  WS2812B for light that follows the music: not supported in software yet),
+  wired to a 5 V and a GND pin of the GPIO header (and a data pin for
+  WS2812B); a drop of CA glue for the light box.
 - 0.5 mm foam tape for the ledge under the glass (optional).
 - 4 rubber feet, 10 mm.
 - Double-sided tape (3M VHB) or 3M Dual Lock (removable) for the tongue.
@@ -100,10 +126,15 @@ ribbon would need about 105 mm.
    brackets. Plug in its ribbon and power cable.
 3. Fan to the back wall (label inwards, blowing out), cable to J14.
 4. Board onto the tray (split tray: splices underneath first), M2.5 screws.
-5. Plug the ribbon into J5 and the display power into the GPIO header
-   (5 V, GND), the button wires into J2 13-14, then lift the tray into the
+5. Logo: the diffuser between the two ribs behind the logo, flat against the
+   wall; the LED strip on the inside of the light box's back plate (LEDs
+   towards the wall), its wires out through the hole; the light box between
+   the ribs onto the diffuser, a drop of CA glue at each end.
+6. Plug the ribbon into J5 and the display power into the GPIO header
+   (5 V, GND), the LED strip into the GPIO header too (and the button wires
+   into J2 13-14 if there is a panel button), then lift the tray into the
    body, ports into the back slots, and screw it from below (6 x M3).
-6. Tongue to the body's front wall (2 x M3), tape on its top face, slide it
+7. Tongue to the body's front wall (2 x M3), tape on its top face, slide it
    under the controller.
 
 ## Parameters worth checking
@@ -120,7 +151,9 @@ ribbon would need about 105 mm.
 | `tongue_t` | 3 | must stay below the controller's ground clearance (5-6 mm measured) minus the tape |
 | `fan_x`, `fan_z` | 65, 52 | fan centre on the back wall (above USB-C and USB) |
 | `sd_skin` | 0.8 | back wall left in front of the microSD slot (cut out to use the card) |
-| `button_d` | 12 | panel button hole; 0 for none |
+| `button_d` | 0 | panel button hole in the left wall (12 for a 12 mm button); 0 for none |
+| `logo` | true | the lit logo in the back wall |
+| `logo_x`, `logo_z` | 134.6, 49 | logo centre (x from the left as the DJ sees it); OpenSCAD's console reports the light box's room to the fan and the display |
 
 OpenSCAD prints the box size and the display's clearances in its console.
 
