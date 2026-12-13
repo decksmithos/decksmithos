@@ -51,14 +51,21 @@
 // (loop: its 8-beat fade; brake: a cut near the end of the brake, the
 // incoming track coming up on its own fader).
 //
-// PLAY on the waiting deck (any controller) while Auto DJ runs and the
-// skin's FADE NOW ([Skin],dsm_adj_fade_now) start the planned transition
+// The skin's FADE NOW ([Skin],dsm_adj_fade_now) starts the planned transition
 // from the next beat, the same as it would come by itself: what comes before
 // it first (riser 16 beats, loop roll and brake start it). Asked again
 // meanwhile: at once. So does a controller's crossfader moved all the way
-// to the waiting deck (Mixxx patch 0021: [AutoDJ],fade_by_script and
+// to the stopped waiting deck (Mixxx patch 0021: [AutoDJ],fade_by_script and
 // fade_request; stock Mixxx makes a hard cut). Mixxx's own "Fade" button of
 // the Auto DJ table is hidden by the skin.
+//
+// PLAY on the waiting deck (any controller) while Auto DJ runs is the DJ
+// taking over (Mixxx patch 0034): the DJ hears it on the headphones, plays
+// its loops and cues, mixes it in with the crossfader; Auto DJ waits, and
+// nothing comes before the transition (tempo, effects). The crossfader all
+// the way to that deck ends the old track (the next one is loaded); paused,
+// the deck goes back to its planned start; FADE NOW plays the planned
+// transition from where it is.
 //
 // For every transition: if the tempos can be matched, the incoming track
 // takes the playing track's tempo and phase, with keylock, and afterwards
@@ -536,7 +543,7 @@ DecksmithAutoDJ.onAnalysis = function(group) {
 
 DecksmithAutoDJ.onCountdown = function(seconds) {
     var p = this.plan;
-    if (!p || p.pre || !p.name || seconds <= 0 || this.transition) {
+    if (!p || p.pre || !p.name || seconds <= 0 || this.transition || this.djPlays(p)) {
         return;
     }
     if (p.lead && !p.leadStarted && seconds <= this.CONFIG.tempoLeadSeconds) {
@@ -781,9 +788,8 @@ DecksmithAutoDJ.releaseLoop = function(group) {
 // --- The transition -----------------------------------------------------------
 
 // PLAY pressed (on any controller, or the keyboard) on the waiting deck while
-// Auto DJ runs: start the transition now (FADE NOW) instead of playing the
-// track under the one on air (not tied to the headphone cue: the waiting
-// deck has it on while Auto DJ runs).
+// Auto DJ runs: the DJ takes over (no transition from this script; Mixxx
+// waits for the DJ).
 // Auto DJ itself sets next_transition_beats back to -1 just before it
 // starts the waiting deck; a transition still a while away (and no fade_now
 // just asked for) means the press came from a DJ.
@@ -796,9 +802,20 @@ DecksmithAutoDJ.manualStart = function(group) {
 };
 
 DecksmithAutoDJ.fadeNow = function() {
+    var p = this.plan;
     this.fadeRequestedAt = Date.now();
     engine.setValue("[AutoDJ]", "fade_now", 1);
     engine.setValue("[AutoDJ]", "fade_now", 0);
+    if (p && !this.transition && this.djPlays(p)) {
+        // Auto DJ does not start a deck the DJ already plays: the transition
+        // starts here
+        this.startTransition(p.from, p.to);
+    }
+};
+
+// The DJ plays the waiting deck (Auto DJ waits for the DJ)
+DecksmithAutoDJ.djPlays = function(p) {
+    return engine.getValue(p.to, "play") > 0 && engine.getValue(p.from, "play") > 0;
 };
 
 DecksmithAutoDJ.onPlay = function(group, value) {
@@ -814,9 +831,8 @@ DecksmithAutoDJ.onPlay = function(group, value) {
     }
     if (value > 0 && engine.getValue(other, "play") > 0 && !this.transition &&
             this.manualStart(group)) {
-        this.log("PLAY on " + group + ": fade now");
-        engine.setValue(group, "play", 0);
-        this.requestTransition();
+        this.log("PLAY on " + group + ": the DJ takes over, Auto DJ waits");
+        this.stopTimer("lead");
     } else if (value > 0 && engine.getValue(other, "play") > 0 && !this.transition) {
         this.startTransition(other, group);
     } else if (value === 0 && this.transition && this.transition.from === group) {
