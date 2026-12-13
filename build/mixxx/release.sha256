@@ -1,4 +1,4 @@
-# Mixxx 2.5.6+dfsg-3~deb13decksmithos17, release mixxx/2.5.6+dfsg-3_deb13decksmithos17 of decksmithos/decksmithos
-# Written by pin-release.sh on 2026-12-08; verified against the release SHA256SUMS.
-1cb9052752edf6cc4d728ff59a8d68343976281e0d12324b7ce9a9e177eb38fa  mixxx-data_2.5.6+dfsg-3.deb13decksmithos17_all.deb
-ac643f01dd49e45bd2426df640669294a44906a027945ba61b58bd90670be909  mixxx_2.5.6+dfsg-3.deb13decksmithos17_arm64.deb
+# Mixxx 2.5.6+dfsg-3~deb13decksmithos18, release mixxx/2.5.6+dfsg-3_deb13decksmithos18 of decksmithos/decksmithos
+# Written by pin-release.sh on 2026-12-13; verified against the release SHA256SUMS.
+70023a49865728536bed9d18d7efb13bf49d28ebf016a9090508ac7aeff57c43  mixxx-data_2.5.6+dfsg-3.deb13decksmithos18_all.deb
+d33382aa9555d20d879973b4e9f618da5ca016c345e3768592723e2f2f051e50  mixxx_2.5.6+dfsg-3.deb13decksmithos18_arm64.deb
